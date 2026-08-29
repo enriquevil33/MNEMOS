@@ -225,3 +225,7 @@ landing/assets/favicon.svg
 .claude/settings.json
 
 backups/
+
+# Respaldos locales de la actualización (contienen configuración con secretos)
+.env.respaldo*
+*.respaldo

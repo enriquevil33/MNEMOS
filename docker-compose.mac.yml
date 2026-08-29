@@ -14,8 +14,9 @@ services:
       - DATABASE_URL=postgresql://momo:momo_local_2026@host.docker.internal:5433/mnemos_db
       - REDIS_URL=redis://host.docker.internal:6380/0
       - PYTHONUNBUFFERED=1
-      - LLM_PROVIDER=ollama
+      - LLM_PROVIDER=llamacpp
       - OLLAMA_BASE_URL=http://192.168.65.254:11434/v1
+      - LLAMACPP_BASE_URL=http://192.168.65.254:11434/v1
       - LOCAL_LLM_BASE_URL=http://192.168.65.254:11434/v1
       - LOCAL_LLM_MODEL=llama3.2:3b
       - EMBEDDING_PROVIDER=ollama
@@ -27,10 +28,10 @@ services:
       - WHISPER_DEVICE=cpu
       - WHISPER_MODEL=base
       - MEMORY_ENABLED=true
-      - MEMORY_PROVIDER=ollama
+      - MEMORY_PROVIDER=llamacpp
       - CHUNK_SIZE=1024
       - CHUNK_OVERLAP=100
-      - HYPERGRAPH_LLM_PROVIDER=ollama
+      - HYPERGRAPH_LLM_PROVIDER=llamacpp
       - SECRET_KEY=mnemos_siss_2026_local
       - UPLOAD_FOLDER=/app/uploads
       - ARCHIVE_FOLDER=/app/archive
@@ -49,8 +50,9 @@ services:
       - DATABASE_URL=postgresql://momo:momo_local_2026@host.docker.internal:5433/mnemos_db
       - REDIS_URL=redis://host.docker.internal:6380/0
       - PYTHONUNBUFFERED=1
-      - LLM_PROVIDER=ollama
+      - LLM_PROVIDER=llamacpp
       - OLLAMA_BASE_URL=http://192.168.65.254:11434/v1
+      - LLAMACPP_BASE_URL=http://192.168.65.254:11434/v1
       - LOCAL_LLM_BASE_URL=http://192.168.65.254:11434/v1
       - LOCAL_LLM_MODEL=llama3.2:3b
       - EMBEDDING_PROVIDER=ollama
