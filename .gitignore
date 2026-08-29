@@ -5,3 +5,8 @@
 __pycache__/
 data/uploads/
 .DS_Store
+
+# Secrets — nunca al repositorio
+.env
+.env.local
+.env.*.local
