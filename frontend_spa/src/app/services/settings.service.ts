@@ -2,6 +2,7 @@ import { Injectable, signal, inject } from '@angular/core';
 import { HttpClient, HttpParams } from '@angular/common/http';
 import { firstValueFrom } from 'rxjs';
 import { ApiEndpoints } from '@core/constants/api-endpoints';
+import { LlmAvailabilityService } from './llm-availability.service';
 import {
   ModelsResponse,
   CurrentModelResponse,
@@ -9,7 +10,6 @@ import {
   SystemPromptsResponse,
   SystemPrompt,
   LibrarySearchResponse,
-  ModelPullRequest,
   ModelPullResponse,
   PullStatusResponse,
   MemoriesResponse,
@@ -22,6 +22,7 @@ import {
 })
 export class SettingsService {
   private http = inject(HttpClient);
+  private llmAvailability = inject(LlmAvailabilityService);
 
   // State
   models = signal<ModelsResponse | null>(null);
@@ -152,9 +153,6 @@ export class SettingsService {
       const prefs = await firstValueFrom(
         this.http.get<ChatPreferences>(ApiEndpoints.SETTINGS_CHAT)
       );
-      if (prefs && !prefs.ollama_num_ctx) {
-        prefs.ollama_num_ctx = 2048;
-      }
       this.chatPreferences.set(prefs);
     } catch (error) {
       console.error('Failed to load chat preferences', error);
@@ -167,6 +165,10 @@ export class SettingsService {
         this.http.post(ApiEndpoints.SETTINGS_CHAT, prefs)
       );
       await this.loadChatPreferences();
+      // The provider or endpoint may have just changed. force=true skips the
+      // server-side cache so dormant features light up immediately rather than
+      // up to 30s later.
+      await this.llmAvailability.refresh(true);
     } catch (error) {
       console.error('Failed to save chat preferences', error);
       throw error;
@@ -242,16 +244,6 @@ export class SettingsService {
     }
   }
 
-  async pullModel(request: ModelPullRequest): Promise<ModelPullResponse> {
-    try {
-      return await firstValueFrom(
-        this.http.post<ModelPullResponse>(ApiEndpoints.SETTINGS_PULL, request)
-      );
-    } catch (error) {
-      console.error('Failed to pull model', error);
-      throw error;
-    }
-  }
 
   async scanImports(): Promise<string[]> {
     try {
@@ -291,37 +283,6 @@ export class SettingsService {
       await this.loadModels();
     } catch (error) {
       console.error('Failed to import model', error);
-      throw error;
-    }
-  }
-
-  async getOllamaStatus(): Promise<{ status: string; id?: string }> {
-    try {
-      return await firstValueFrom(
-        this.http.get<{ status: string; id?: string }>(ApiEndpoints.SETTINGS_OLLAMA_STATUS)
-      );
-    } catch (error) {
-      console.error('Failed to get Ollama status', error);
-      return { status: 'error' };
-    }
-  }
-
-  // Returns an observable for streaming progress
-  installOllamaService() {
-    return this.http.post(ApiEndpoints.SETTINGS_OLLAMA_INSTALL, {}, {
-      responseType: 'text',
-      observe: 'events',
-      reportProgress: true
-    });
-  }
-
-  async startOllamaService(): Promise<{ status: string; id?: string }> {
-    try {
-      return await firstValueFrom(
-        this.http.post<{ status: string; id?: string }>(ApiEndpoints.SETTINGS_OLLAMA_START, {})
-      );
-    } catch (error) {
-      console.error('Failed to start Ollama service', error);
       throw error;
     }
   }

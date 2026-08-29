@@ -1,35 +1,37 @@
 @echo off
 
-:: --- DOCKER DESKTOP CHECK ---
-docker info >nul 2>&1
+:: --- CONTAINER RUNTIME (Docker or Podman) ---
+call "%~dp0runtime-detect.bat"
 if %errorlevel% neq 0 (
-    if exist "C:\Program Files\Docker\Docker\Docker Desktop.exe" (
-        echo Docker Desktop is installed but not running. Launching it...
-        start "" "C:\Program Files\Docker\Docker\Docker Desktop.exe"
-        echo Waiting for Docker to be ready...
-        :wait_docker
-        timeout /t 5 /nobreak >nul
-        docker info >nul 2>&1
-        if %errorlevel% neq 0 goto wait_docker
-        echo Docker Desktop is now ready.
-    ) else (
-        cls
-        echo =================================================================
-        echo   MNEMOS requires Docker Desktop to run.
-        echo.
-        echo   It looks like Docker Desktop is not installed.
-        echo.
-        echo   Official download:
-        echo   https://docs.docker.com/desktop/setup/install/windows-install/
-        echo.
-        echo   Opening the URL in your browser...
-        echo =================================================================
-        start "" "https://docs.docker.com/desktop/setup/install/windows-install/"
+    pause
+    exit /b 1
+)
+echo Using container runtime: %MNEMOS_DETECTED_RUNTIME%
+:: --------------------------------------------
+
+:: --- FIRST-RUN .env BOOTSTRAP ---
+if not exist ".env" (
+    echo.
+    echo =================================================================
+    echo   First run detected. Choose a hardware profile:
+    echo.
+    echo     [1] Low     - CPU-only laptop (MiniLM-L6, 384 dims)
+    echo     [2] Medium  - Modern laptop, optional GPU (bge-base, 768)   [default]
+    echo     [3] High    - Desktop with GPU (bge-large, 1024 dims, fp16)
+    echo.
+    echo   You can re-embed your library later from Settings to switch.
+    echo =================================================================
+    set /p PROFILE_CHOICE="Choice (1/2/3, Enter for default): "
+    if "%PROFILE_CHOICE%"=="1" (set PRESET=low) else if "%PROFILE_CHOICE%"=="3" (set PRESET=high) else (set PRESET=medium)
+    echo Applying preset: %PRESET%
+    powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0presets\apply.ps1" -Preset %PRESET%
+    if %errorlevel% neq 0 (
+        echo [ERROR] Failed to create .env. Copy .env.example to .env manually.
         pause
         exit /b 1
     )
 )
-:: ----------------------------
+:: --------------------------------
 
 echo Starting MNEMOS in Default Mode (GPU Enabled)...
 echo.
@@ -57,7 +59,7 @@ if %errorlevel%==1 (
 dir /b models\*.gguf >nul 2>&1
 if %errorlevel%==0 (
     echo Model detected. Starting with llamacpp...
-    docker-compose -f docker-compose.yml --profile llamacpp %DOCKER_CMD%
+    docker-compose -f docker-compose.yml --profile local-llm %DOCKER_CMD%
 ) else (
     echo No model found. Starting without llamacpp.
     docker-compose -f docker-compose.yml %DOCKER_CMD%

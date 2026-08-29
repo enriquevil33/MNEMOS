@@ -4,14 +4,47 @@ import time
 import threading
 from flask import Flask, jsonify
 from sqlalchemy import text
-from config.settings import settings
+from config.settings import LLMProvider, settings
 from app.extensions import db, migrate, celery_app, limiter
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s"
-)
+from app.logging_config import configure_logging
+
+configure_logging()
 logger = logging.getLogger(__name__)
+
+
+def _migration_status() -> dict:
+    """Compare the DB's Alembic revision against the migration scripts' head."""
+    try:
+        from alembic.script import ScriptDirectory
+        from alembic.runtime.migration import MigrationContext
+        from flask_migrate import current_app as _fm_app  # noqa: F401
+        from flask import current_app
+
+        config = current_app.extensions['migrate'].migrate.get_config()
+        script = ScriptDirectory.from_config(config)
+        head = script.get_current_head()
+
+        with db.engine.connect() as conn:
+            db_rev = MigrationContext.configure(conn).get_current_revision()
+
+        return {"ok": db_rev == head, "current": db_rev, "head": head}
+    except Exception as e:
+        return {"ok": False, "detail": str(e)}
+
+
+def _llamacpp_status() -> dict:
+    """Probe llama.cpp with a short timeout; it must never hang readiness."""
+    import requests
+    base = settings.LLAMACPP_BASE_URL.rstrip('/')
+    if base.endswith('/v1'):
+        base = base[:-3].rstrip('/')
+    try:
+        r = requests.get(f"{base}/health", timeout=2)
+        return {"ok": r.status_code == 200}
+    except Exception as e:
+        return {"ok": False, "detail": type(e).__name__}
+
 
 def create_app():
     app = Flask(__name__)
@@ -35,6 +68,9 @@ def create_app():
     db.init_app(app)
     migrate.init_app(app, db)
     limiter.init_app(app)
+
+    from app import logging_config
+    logging_config.init_app(app)
     
     # Configure Celery
     celery_app.conf.update(app.config)
@@ -42,22 +78,20 @@ def create_app():
     # Register Blueprints
     from app.api.documents import bp as documents_bp
     from app.api.chat import bp as chat_bp
-    from app.web import bp as web_bp
     from app.api.conversations import bp as conversations_bp
     from app.api.settings import bp as settings_bp
+    # Imported for their route-registration side effects on settings_bp.
+    from app.api import settings_models, settings_downloads  # noqa: F401
     from app.api.connections import bp as connections_bp
-    from app.api.ollama_manage import bp as ollama_manage_bp # Changed: Import ollama_manage_bp
     from app.api.collections import bp as collections_bp
     from app.api.docs import bp as docs_bp
 
     app.register_blueprint(documents_bp)
     app.register_blueprint(collections_bp)
     app.register_blueprint(chat_bp)
-    app.register_blueprint(web_bp)
     app.register_blueprint(conversations_bp)
     app.register_blueprint(settings_bp, url_prefix='/api/settings') # Changed: Added url_prefix
     app.register_blueprint(connections_bp)
-    app.register_blueprint(ollama_manage_bp, url_prefix='/api/settings/ollama')
     app.register_blueprint(docs_bp)
     
     from app.api.memory import bp as memory_bp
@@ -73,6 +107,10 @@ def create_app():
     app.register_blueprint(wiki_bp)
     from app.api.videomix import bp as videomix_bp
     app.register_blueprint(videomix_bp)
+
+    # CLI commands
+    from app import cli as _cli
+    _cli.register(app)
 
     _health_cache: dict = {"result": None, "at": 0.0}
     _health_lock = threading.Lock()
@@ -104,80 +142,86 @@ def create_app():
             _health_cache["at"] = now
         return jsonify(payload), code
 
-    from sqlalchemy.exc import SQLAlchemyError
-    # Import models to ensure they are registered with SQLAlchemy
-    with app.app_context():
+    _ready_cache: dict = {"result": None, "at": 0.0}
+    _ready_lock = threading.Lock()
+
+    @app.get('/api/ready')
+    def ready():
+        """Readiness: liveness plus migrations applied, and llama.cpp reachable
+        when this deployment actually runs it.
+
+        Distinct from /api/health on purpose. A cold llama.cpp start can take
+        minutes, which is a normal transient state - the process is alive, so
+        liveness stays 200 while readiness reports 503.
+
+        In slim mode (any LLM provider other than llamacpp) the llamacpp key is
+        omitted from the payload entirely rather than reported as ok - saying a
+        service is healthy when it was never probed would mislead an operator.
+        """
+        now = time.monotonic()
+        with _ready_lock:
+            cached = _ready_cache["result"]
+            if cached is not None and now - _ready_cache["at"] < 5.0:
+                return jsonify(cached[0]), cached[1]
+
+        payload: dict = {}
+
         try:
-            # Ensure pgvector extension exists
-            db.session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-            db.session.commit()
-        except SQLAlchemyError:
+            db.session.execute(text("SELECT 1"))
+            payload["db"] = True
+        except Exception:
             db.session.rollback()
-            pass
+            payload["db"] = False
 
         try:
-            db.session.execute(text(
-                "ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS retrieval_top_k INTEGER NOT NULL DEFAULT 10"
-            ))
-            db.session.commit()
-        except SQLAlchemyError:
-            db.session.rollback()
-            pass
+            celery_app.backend.client.ping()
+            payload["redis"] = True
+        except Exception:
+            payload["redis"] = False
 
-        try:
-            db.session.execute(text(
-                "ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS hypergraph_llm_provider VARCHAR(50) DEFAULT ''"
-            ))
-            db.session.execute(text(
-                "ALTER TABLE user_preferences ADD COLUMN IF NOT EXISTS hypergraph_llm_model VARCHAR(255) DEFAULT ''"
-            ))
-            db.session.commit()
-        except SQLAlchemyError:
-            db.session.rollback()
-            pass
+        payload["migrations"] = _migration_status()
 
-        # Pre-warm the embedding model in background so first wiki fuzzy lookup is fast
-        try:
-            def _warm_embedder():
-                from app.services.embedder import EmbedderService
-                logger.info("Pre-warming embedding model...")
-                EmbedderService.get_instance()
-                logger.info("Embedding model ready.")
-            t = threading.Thread(target=_warm_embedder, daemon=True)
-            t.start()
-        except Exception as e:
-            logger.warning(f"Embedding model pre-warm failed (will load on demand): {e}")
+        # Slim deployments never start the llamacpp container, so probing it
+        # would pin readiness at 503 forever. Keyed on settings (a deploy-time
+        # value that tracks which containers compose started) rather than
+        # UserPreferences, which a user can flip at runtime without changing
+        # any infrastructure - readiness would flap for no reason.
+        uses_llamacpp = settings.LLM_PROVIDER == LLMProvider.LLAMACPP
+        if uses_llamacpp:
+            payload["llamacpp"] = _llamacpp_status()
 
-        try:
-            # Import models so SQLAlchemy knows about them
-            from app import models
+        ok = (
+            payload["db"]
+            and payload["redis"]
+            and payload["migrations"]["ok"]
+            and (not uses_llamacpp or payload["llamacpp"]["ok"])
+        )
+        payload["status"] = "ready" if ok else "not_ready"
+        code = 200 if ok else 503
 
-            # Create all tables based on the model definitions
-            # This is idempotent - it won't recreate existing tables
-            db.create_all()
-            logger.info("Database tables created successfully")
+        with _ready_lock:
+            _ready_cache["result"] = (payload, code)
+            _ready_cache["at"] = now
+        return jsonify(payload), code
 
-            # Migrate existing collection_id FK data into junction table
-            from sqlalchemy import text as sql_text
-            db.session.execute(sql_text("""
-                INSERT INTO collection_documents (collection_id, document_id)
-                SELECT collection_id, id FROM documents
-                WHERE collection_id IS NOT NULL
-                ON CONFLICT (collection_id, document_id) DO NOTHING
-            """))
-            db.session.commit()
-            logger.info("Legacy collection_id data migrated to collection_documents junction")
+    # Import models so SQLAlchemy (and Alembic autogenerate) know about them.
+    # Schema is owned entirely by migrations: `flask db upgrade`, run from
+    # entrypoint.sh when RUN_MIGRATIONS=true. Startup performs no DDL.
+    from app import models  # noqa: F401
 
-        except SQLAlchemyError as e:
-            db.session.rollback()
-            logger.warning(f"Database initialization: {e}")
+    # Pre-warming loads the embedding model into VRAM. It must not happen in
+    # create_app(), which runs in every gunicorn worker and in Celery.
+    if os.getenv("PREWARM_EMBEDDER", "false").lower() == "true":
+        def _warm_embedder():
+            from app.services.embedder import EmbedderService
+            logger.info("Pre-warming embedding model...")
+            EmbedderService.get_instance()
+            logger.info("Embedding model ready.")
+        threading.Thread(target=_warm_embedder, daemon=True).start()
 
-        # Create VideoMix output directory
-        try:
-            videomix_output_dir = os.path.join(settings.UPLOAD_FOLDER, 'videomix_output')
-            os.makedirs(videomix_output_dir, exist_ok=True)
-            logger.info(f"VideoMix output directory ready: {videomix_output_dir}")
-        except Exception as e:
-            logger.warning(f"Could not create VideoMix output directory: {e}")
+    try:
+        os.makedirs(os.path.join(settings.UPLOAD_FOLDER, 'videomix_output'), exist_ok=True)
+    except OSError as e:
+        logger.warning(f"Could not create VideoMix output directory: {e}")
 
     return app

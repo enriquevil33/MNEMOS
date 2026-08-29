@@ -50,7 +50,7 @@ Funciona **en tu propio equipo** con modelos locales (llama.cpp) o usando APIs e
 | **Motor de Razonamiento** | Navegación BFS del grafo para descubrir conexiones no obvias entre conceptos de diferentes documentos |
 
 ### Modelos de IA Flexibles
-- **Local**: llama.cpp (GGUF con aceleración CUDA), LM Studio, Ollama
+- **Local**: llama.cpp (GGUF con aceleración CUDA), LM Studio
 - **Cloud**: OpenAI (GPT-4, GPT-4o), Anthropic (Claude Sonnet, Opus), Groq (inferencia ultrarrápida LPU)
 - **Conexiones personalizadas**: cualquier proveedor compatible con API OpenAI (vLLM, DeepSeek, etc.)
 
@@ -80,7 +80,7 @@ Funciona **en tu propio equipo** con modelos locales (llama.cpp) o usando APIs e
 │                 │  │                  │  │                   │
 │ - PDF Process   │  │ - Reasoning Eng  │  │ - OpenAI / Groq   │
 │ - Summarization │  │ - Hypergraph Ext │  │ - Anthropic       │
-│ - Transcribe    │  │ - Summary Svc    │  │ - Ollama / LM St. │
+│ - Transcribe    │  │ - Summary Svc    │  │ - llama.cpp/LM St.│
 │ - Embedder      │  │ - Search (RAG)   │  │ - Tavily/DuckDuck │
 └────────┬────────┘  └────────┬─────────┘  └───────┬───────────┘
          │                    │                    │
@@ -97,14 +97,18 @@ Funciona **en tu propio equipo** con modelos locales (llama.cpp) o usando APIs e
 
 | Contenedor | Tecnología | Puerto | Rol |
 |---|---|---|---|
-| `frontend` | Nginx + Angular 21 | `:5200` | Sirve la SPA moderna |
-| `app` | Flask + Gunicorn | `:5000` | API REST principal |
-| `worker` | Celery + Redis | — | Procesamiento asíncrono (documentos, embeddings, hypergraph) |
+| `frontend` | Nginx + Angular 21 | `:5200` (LAN) | Sirve la SPA moderna — accesible desde móvil, sin autenticación |
+| `app` | Flask + Gunicorn | `:5000` (LAN) | API REST principal (no root; usuario `mnemos`) |
+| `worker` | Celery + Redis | — | Procesamiento asíncrono (documentos, embeddings, hypergraph); `--pool=solo` por defecto |
 | `llamacpp` | llama.cpp server | `:8082` | Inferencia local con GPU (CUDA) |
-| `db` | PostgreSQL 16 + pgvector | `:5433` | Base de datos + búsqueda vectorial |
-| `redis` | Redis 7 | `:6380` | Cola de tareas + caché + sesiones |
-| `adminer` | Adminer | `:8080` | Gestión de BD desde el navegador |
+| `db` | PostgreSQL 16 + pgvector | `127.0.0.1:5433` | Base de datos + búsqueda vectorial |
+| `redis` | Redis 7 | `127.0.0.1:6380` | Cola de tareas + caché + sesiones |
+| `adminer` | Adminer | `127.0.0.1:8080` (opt-in) | `docker-compose --profile tools up -d adminer` |
 | `mcp` | Python MCP | — | Servidor MCP para Claude Desktop / OpenCode |
+
+Solo `frontend` y `app` son accesibles desde la red local a propósito (uso desde móvil); el resto está limitado a `127.0.0.1`. No hay autenticación todavía — no exponer este stack a internet.
+
+El arranque de los contenedores no requiere red: los modelos de Whisper vienen incluidos en la imagen y las migraciones de base de datos se aplican con Alembic (`flask db upgrade`, controlado por `RUN_MIGRATIONS=true`), no con `db.create_all()`.
 
 ---
 
@@ -152,14 +156,14 @@ Motor principal de RAG que implementa:
 
 ### LLMClient (`app/services/llm_client.py`)
 Cliente unificado para múltiples proveedores:
-- Abstracción de APIs de OpenAI, Anthropic, llama.cpp, LM Studio y Ollama
+- Abstracción de APIs de OpenAI, Anthropic, llama.cpp y LM Studio
 - Soporte para modelos de visión (imágenes en conversación)
 - Manejo consistente de mensajes, respuestas y logging detallado
 
 ### EmbedderService (`app/services/embedder.py`)
 Generación de embeddings vectoriales:
 - Local con sentence-transformers (all-MiniLM-L6-v2, bge-m3, etc.)
-- Remoto con OpenAI / LM Studio / Ollama
+- Remoto con OpenAI / LM Studio
 - Procesamiento por lotes con auto-batching según VRAM
 - Cache LRU de modelos y soporte FP16 para mayor velocidad
 
@@ -246,10 +250,57 @@ Resúmenes estructurados con patrón Map-Reduce:
 
 ## Instalación
 
+### Un solo comando (recomendado)
+
+Pega esto en PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/qepri/MNEMOS/main/install.ps1 | iex
+```
+
+Comprueba WSL2, instala Podman **solo si no tienes ningún runtime de
+contenedores**, descarga la última versión publicada de MNEMOS (no necesitas
+git) y la arranca **descargando imágenes ya construidas** — en tu máquina no se
+compila nada. Unos minutos en una conexión normal.
+
+> **Privacidad**: el registro de imágenes aloja el *software*, no tus datos —
+> la misma relación que tiene una descarga de instalador con la app que
+> instala. Tus documentos, la base de datos y las búsquedas nunca salen de tu
+> máquina, y una vez instalado MNEMOS funciona sin conexión.
+>
+> ¿Desarrollas o quieres embeddings por GPU? La compilación desde código sigue
+> siendo el camino: clona el repo y usa `start.bat` — sin `MNEMOS_VERSION` en
+> tu `.env`, nada de la maquinaria de releases se activa.
+
+No necesitas Docker Desktop. No necesitas GPU. No necesitas modelo de lenguaje
+para subir y buscar documentos.
+
+Al terminar, el instalador deja el comando `mnemos` disponible en tu PATH:
+
+```powershell
+mnemos           # arrancar (abre http://localhost:5200)
+mnemos stop      # parar
+mnemos logs      # ver el log de la app
+mnemos backup    # copia de seguridad de la base de datos
+mnemos update    # actualizar a la última versión publicada
+```
+
+Funciona desde cualquier carpeta y en la misma ventana que ya tienes abierta —
+no hace falta reiniciar la terminal. Es un único archivo
+(`%LOCALAPPDATA%\Microsoft\WindowsApps\mnemos.cmd`); borrarlo quita el comando y
+nada más.
+
 ### Requisitos
-- **Windows 10/11**
-- **Docker Desktop** instalado y funcionando
+- **Windows 10/11** con WSL2 (el instalador lo comprueba y lo activa si falta)
+- **Un runtime de contenedores**: Podman (`winget install RedHat.Podman`) o
+  Docker Desktop. Cualquiera de los dos; MNEMOS se comporta igual.
 - Hardware según la tabla de recomendaciones arriba
+
+> Si ya tienes Docker Desktop, MNEMOS lo usará. Los volúmenes de Docker y Podman
+> son independientes: si cambias de runtime, tu biblioteca indexada no se pierde,
+> pero deja de verse hasta que migres la base de datos (ver más abajo).
+
+### Instalación manual
 
 ### Pasos
 
@@ -273,7 +324,65 @@ Resúmenes estructurados con patrón Map-Reduce:
 ### Notas importantes
 - **Primera ejecución**: tarda unos minutos en descargar dependencias y construir imágenes.
 - **Modelos GGUF**: coloca tus modelos `.gguf` en la carpeta `models/`. Si hay al menos uno, `start.bat` activa el servidor llama.cpp automáticamente.
-- **Sin GPU**: si no tienes NVIDIA CUDA, usa `docker-compose up -d` (el servicio llama.cpp fallará pero el resto funciona) o edita `docker-compose.yml` para deshabilitar `llamacpp`.
+- **Sin GPU**: no hace falta hacer nada — `docker compose up -d` ya no arranca `llamacpp`. Ver la sección siguiente.
+
+### Funciona sin ningún LLM
+
+No necesitas modelo de lenguaje para empezar. Ejecuta `start-lite.bat`, sube un PDF y búscalo — sin Ollama, sin GPU, sin clave de API.
+
+| Funciona sin LLM | Necesita un LLM |
+|---|---|
+| Subida e indexado (PDF, EPUB, audio, vídeo, YouTube) | Chat con citas |
+| Búsqueda semántica (pgvector) | Resúmenes de documentos |
+| Búsqueda por palabras clave (FTS) | Grafo de conceptos y wiki |
+| Fusión RRF, reordenado MMR | |
+
+Los documentos indexados sin LLM quedan como `completed`, nunca como error: sus fragmentos y embeddings están intactos y son buscables. Las funciones que sí lo necesitan muestran una explicación con un botón **"Connect a model"** en lugar de una pantalla vacía; el botón lleva directo a Ajustes → Chat Settings con el formulario de conexión ya abierto, no solo a la página de Ajustes en general.
+
+Si eliges llama.cpp local y todavía no tienes ningún modelo instalado, el mismo panel ofrece un botón **"Install a local model"** que te lleva a Discover Models — donde puedes buscar en Hugging Face y descargar un GGUF — en vez de dejarte solo con un "No models found".
+
+Cuando conectes un proveedor, Ajustes → Chat ofrece generar los resúmenes y conceptos que falten para los documentos ya indexados. No vuelve a extraer ni a recalcular embeddings, y nunca arranca solo.
+
+### Usa tu propio servidor LLM (modo slim)
+
+MNEMOS incluye un contenedor llama.cpp, pero probablemente ya tengas Ollama o LM Studio corriendo. El modo slim omite el servidor incluido: sin segunda descarga de modelo y sin GPU.
+
+**Requisitos**: Docker. Un servidor compatible con OpenAI es opcional — sin él tendrás indexado y búsqueda:
+- **Ollama** → `http://localhost:11434/v1`
+- **LM Studio** → `http://localhost:1234/v1` (arranca el servidor desde la pestaña Developer)
+
+```bash
+git clone https://github.com/qepri/MNEMOS.git
+cd mnemos/dev
+
+# Crea .env desde el preset slim
+powershell -ExecutionPolicy Bypass -File presets/apply.ps1 -Preset slim
+
+# Arranca todo excepto el servidor LLM incluido
+docker compose up -d
+```
+
+Abre <http://localhost:5200>.
+
+El preset apunta a Ollama por defecto. Para LM Studio u otro puerto, edita `.env`:
+
+```env
+LLM_PROVIDER=lm_studio
+LOCAL_LLM_BASE_URL=http://host.docker.internal:1234/v1
+```
+
+Usa `host.docker.internal`, no `localhost`: dentro de un contenedor `localhost` es el contenedor mismo.
+
+> `LLM_PROVIDER=lm_studio` funciona con **cualquier** servidor compatible con OpenAI (Ollama, vLLM, llama-server). El nombre es histórico. No uses `custom`: esa ruta requiere una conexión guardada en la base de datos y falla en una instalación nueva.
+
+**Verifica**: `curl http://localhost:5000/api/ready` debe devolver `200` y `"status": "ready"`. En modo slim la respuesta no incluye el campo `llamacpp` — es correcto, no hay servidor incluido que reportar.
+
+**¿Prefieres el servidor incluido?** `docker compose --profile local-llm up -d` (requiere GPU NVIDIA; pon `LLM_PROVIDER=llamacpp` en `.env`).
+
+Notas:
+- Los **embeddings corren en CPU** en modo slim, dejando la GPU libre para tu propio servidor.
+- **Cambiar de modo es seguro**: el preset slim no toca `EMBEDDING_MODEL` ni `EMBEDDING_DIMENSION`, así que tus documentos y vectores siguen siendo válidos.
+- Los presets solo escriben `.env` si no existe. Para migrar una instalación existente, edita esas tres claves a mano.
 
 ---
 
@@ -281,7 +390,7 @@ Resúmenes estructurados con patrón Map-Reduce:
 
 | Variable | Valores | Propósito |
 |---|---|---|
-| `LLM_PROVIDER` | `openai`, `anthropic`, `lm_studio`, `ollama` | Selecciona el motor de LLM |
+| `LLM_PROVIDER` | `openai`, `anthropic`, `lm_studio`, `llamacpp`, `custom` | Selecciona el motor de LLM |
 | `OPENAI_API_KEY` | `sk-...` | API key de OpenAI |
 | `OPENAI_MODEL` | `gpt-4o-mini`, `gpt-4o`, etc. | Modelo de OpenAI |
 | `ANTHROPIC_API_KEY` | `sk-ant-...` | API key de Anthropic |
@@ -380,7 +489,7 @@ El LLM genera consultas de búsqueda automáticamente y los resultados se integr
 ### Memoria a Largo Plazo
 ```env
 MEMORY_ENABLED=true
-MEMORY_PROVIDER=ollama        # o openai
+MEMORY_PROVIDER=llamacpp      # o openai
 ```
 El sistema extrae hechos sobre el usuario y los recuerda entre conversaciones.
 
@@ -425,6 +534,93 @@ Editar `claude_desktop_config.json`:
 | Sin respuesta del LLM | LLM no configurado | Verificar `LLM_PROVIDER` y credenciales en `.env` |
 | Whisper sin memoria | Modelo muy grande | Usar `WHISPER_MODEL=base` o `tiny` |
 | LM Studio no conecta | CORS o URL incorrecta | Verificar `http://host.docker.internal:1234/v1` y CORS habilitado |
+| Chat "dormido" con el servidor LLM encendido | Puede ser red del contenedor, no falta de modelo | `docker-compose exec app python -c "import requests;print(requests.get('http://host.docker.internal:11434',timeout=3).status_code)"` — si falla, es red |
+| La biblioteca aparece vacía tras cambiar de runtime | Los volúmenes son por runtime | Tus datos siguen en el otro runtime — ver "Cambiar de Docker a Podman" |
+| Dice que no hay runtime pero existe `podman-machine-default` en WSL | Instalación antigua sin CLI | `winget install RedHat.Podman`, o `wsl --unregister podman-machine-default` |
+
+---
+
+## Cambiar de Docker a Podman (o al revés)
+
+Los archivos subidos (`./data/uploads`) se conservan solos — son carpetas del
+host. Lo único que hay que mover es la base de datos, porque los volúmenes con
+nombre pertenecen a cada runtime:
+
+```bat
+:: 1. Con Docker todavía activo - vuelca la base de datos
+docker-compose exec -T db pg_dump -U mnemos_user mnemos_db > backups\migrate.sql
+
+:: 2. Para el stack y arranca con Podman
+docker-compose down
+set MNEMOS_RUNTIME=podman
+start-lite.bat
+
+:: 3. Restaura dentro de la base de datos de Podman
+type backups\migrate.sql | docker-compose exec -T db psql -U mnemos_user mnemos_db
+```
+
+Los embeddings viajan dentro del volcado: **no hay que reindexar ni volver a
+subir nada**. Deja `MNEMOS_RUNTIME=podman` puesto (o desinstala Docker Desktop)
+para que los siguientes arranques no vuelvan al runtime anterior.
+
+## Actualizaciones
+
+**Las actualizaciones son manuales.** MNEMOS no comprueba si hay versiones
+nuevas al arrancar, no actualiza en segundo plano y no te avisa. Se queda en la
+versión que tengas hasta que pidas cambiarla:
+
+```powershell
+mnemos update
+```
+
+Qué hace, en este orden:
+
+1. Lee `MNEMOS_VERSION` de tu `.env` y pregunta a GitHub cuál es la última
+   release. Si coinciden, no hace nada y termina.
+2. Te pide confirmación mostrando de qué versión a cuál.
+3. **Hace copia de seguridad de la base de datos** en
+   `backups/mnemos_db_<version>_<fecha>.sql` y te dice la ruta. Si la copia
+   falla o sale vacía, se detiene sin haber tocado nada.
+4. Descarga los archivos de la nueva versión y los **superpone** a los que ya
+   tienes. No borra directorios: tu `.env` (con tus API keys y ajustes),
+   `uploads/`, `backups/` y `models/` no están en el paquete y quedan intactos.
+5. Reescribe únicamente la línea `MNEMOS_VERSION=` de tu `.env`.
+6. Descarga las imágenes nuevas y reinicia.
+
+La copia de seguridad va **primero** porque las migraciones de esquema se
+aplican solas cuando arranca el contenedor: para cuando la app responde, la
+base de datos ya ha cambiado.
+
+**No hay rollback automático**, a propósito: sería el camino menos probado del
+programa y solo se ejecutaría cuando algo ya ha ido mal. Si la actualización
+falla, el script imprime la ruta del backup y el comando para restaurarlo:
+
+```powershell
+cd $env:USERPROFILE\mnemos
+docker-compose up -d --wait db
+cmd /c 'docker-compose exec -T db psql -U mnemos_user mnemos_db < "backups\<tu-backup>.sql"'
+```
+
+Comillas simples fuera, dobles dentro: PowerShell pasa la línea entera a cmd,
+que es quien hace la redirección `<`. Si las inviertes, no funciona.
+
+Para hacer una copia cuando quieras, sin actualizar nada:
+
+```powershell
+mnemos backup
+```
+
+Guarda el volcado en `backups/mnemos_db_<fecha>.sql`, comprueba que no ha
+salido vacío y te imprime el comando de restauración. Cubre la base de datos —
+documentos, fragmentos, grafo, conversaciones y ajustes. Los archivos subidos
+viven en `uploads/` y se copian aparte, con copiar la carpeta.
+
+> Si instalaste clonando el repositorio, tu `.env` no tiene `MNEMOS_VERSION` y
+> `mnemos update` te lo dirá en vez de actuar. Ahí la actualización es
+> `git pull` y `start.bat`.
+
+Las reglas que siguen estos scripts están escritas en
+[`INSTALLER-CONSTITUTION.md`](INSTALLER-CONSTITUTION.md).
 
 ---
 
@@ -566,7 +762,7 @@ It runs **on your own hardware** with local models (llama.cpp) or connects to ex
 | **Reasoning Engine** | BFS graph traversal to discover non-obvious connections across documents |
 
 ### Flexible AI Models
-- **Local**: llama.cpp (GGUF with CUDA), LM Studio, Ollama
+- **Local**: llama.cpp (GGUF with CUDA), LM Studio
 - **Cloud**: OpenAI (GPT-4, GPT-4o), Anthropic (Claude), Groq (ultra-fast LPU)
 - **Custom endpoints**: Any OpenAI-compatible provider (vLLM, DeepSeek, etc.)
 
@@ -596,7 +792,7 @@ It runs **on your own hardware** with local models (llama.cpp) or connects to ex
 │                 │  │                  │  │                   │
 │ - PDF Process   │  │ - Reasoning Eng  │  │ - OpenAI / Groq   │
 │ - Summarization │  │ - Hypergraph Ext │  │ - Anthropic       │
-│ - Transcribe    │  │ - Summary Svc    │  │ - Ollama / LM St. │
+│ - Transcribe    │  │ - Summary Svc    │  │ - llama.cpp/LM St.│
 │ - Embedder      │  │ - Search (RAG)   │  │ - Tavily/DuckDuck │
 └────────┬────────┘  └────────┬─────────┘  └───────┬───────────┘
          │                    │                    │
@@ -613,14 +809,18 @@ It runs **on your own hardware** with local models (llama.cpp) or connects to ex
 
 | Container | Technology | Port | Role |
 |---|---|---|---|
-| `frontend` | Nginx + Angular 21 | `:5200` | Serves the modern SPA |
-| `app` | Flask + Gunicorn | `:5000` | Main REST API |
-| `worker` | Celery + Redis | — | Async processing (documents, embeddings, hypergraph) |
+| `frontend` | Nginx + Angular 21 | `:5200` (LAN) | Serves the SPA — reachable from mobile, no authentication |
+| `app` | Flask + Gunicorn | `:5000` (LAN) | Main REST API (non-root, `mnemos` user) |
+| `worker` | Celery + Redis | — | Async processing (documents, embeddings, hypergraph); `--pool=solo` by default |
 | `llamacpp` | llama.cpp server | `:8082` | Local GPU-accelerated inference (CUDA) |
-| `db` | PostgreSQL 16 + pgvector | `:5433` | Database + vector search |
-| `redis` | Redis 7 | `:6380` | Task queue + cache + sessions |
-| `adminer` | Adminer | `:8080` | Web database management |
+| `db` | PostgreSQL 16 + pgvector | `127.0.0.1:5433` | Database + vector search |
+| `redis` | Redis 7 | `127.0.0.1:6380` | Task queue + cache + sessions |
+| `adminer` | Adminer | `127.0.0.1:8080` (opt-in) | `docker-compose --profile tools up -d adminer` |
 | `mcp` | Python MCP | — | MCP server for Claude Desktop / OpenCode |
+
+Only `frontend` and `app` are deliberately reachable from the LAN (mobile access); everything else is bound to `127.0.0.1`. There is no authentication yet — do not expose this stack to the internet.
+
+Container start requires no network: the Whisper model ships baked into the image, and schema changes are applied via Alembic (`flask db upgrade`, gated by `RUN_MIGRATIONS=true`), not `db.create_all()`.
 
 ---
 
@@ -668,14 +868,14 @@ Main RAG engine implementing:
 
 ### LLMClient (`app/services/llm_client.py`)
 Unified client for multiple providers:
-- API abstraction for OpenAI, Anthropic, llama.cpp, LM Studio, Ollama
+- API abstraction for OpenAI, Anthropic, llama.cpp, LM Studio
 - Vision model support (images in conversation)
 - Consistent message/response handling with detailed logging
 
 ### EmbedderService (`app/services/embedder.py`)
 Vector embedding generation:
 - Local with sentence-transformers (all-MiniLM-L6-v2, bge-m3, etc.)
-- Remote with OpenAI / LM Studio / Ollama
+- Remote with OpenAI / LM Studio
 - Batch processing with auto-batching by VRAM
 - LRU model cache and FP16 support for speed
 
@@ -762,10 +962,57 @@ Map-Reduce structured summaries:
 
 ## Installation
 
+### One command (recommended)
+
+Paste this into PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/qepri/MNEMOS/main/install.ps1 | iex
+```
+
+It checks WSL2, installs Podman **only if you have no container runtime**,
+downloads the latest MNEMOS release (no git required), and starts it by
+**pulling prebuilt images** — nothing compiles on your machine. A few minutes
+on a normal connection.
+
+> **Privacy**: the image registry hosts the *software*, not your data — the
+> same relationship an installer download has to the app it installs. Your
+> documents, database and searches never leave your machine, and MNEMOS runs
+> offline once installed.
+>
+> Developing, or want GPU embeddings? Building from source remains the path:
+> clone the repo and use `start.bat` — without `MNEMOS_VERSION` in your
+> `.env`, none of the release machinery activates.
+
+No Docker Desktop required. No GPU required. No language model required to
+upload and search documents.
+
+When it finishes, the installer leaves a `mnemos` command on your PATH:
+
+```powershell
+mnemos           # start (opens http://localhost:5200)
+mnemos stop      # stop
+mnemos logs      # tail the app log
+mnemos backup    # back up the database
+mnemos update    # move to the latest published release
+```
+
+It works from any folder and in the window you already have open — no terminal
+restart needed. It is a single file
+(`%LOCALAPPDATA%\Microsoft\WindowsApps\mnemos.cmd`); deleting it removes the
+command and nothing else.
+
 ### Requirements
-- **Windows 10/11**
-- **Docker Desktop** installed and running
+- **Windows 10/11** with WSL2 (the installer checks, and enables it if missing)
+- **A container runtime**: Podman (`winget install RedHat.Podman`) or Docker
+  Desktop. Either works; MNEMOS behaves identically on both.
 - Hardware per the recommendations table above
+
+> If you already have Docker Desktop, MNEMOS uses it. Docker and Podman keep
+> separate volume stores: switching runtimes doesn't lose your indexed library,
+> but it stops being visible until you migrate the database (see below).
+
+### Manual installation
 
 ### Steps
 
@@ -789,7 +1036,65 @@ Map-Reduce structured summaries:
 ### Important notes
 - **First run**: takes a few minutes to download dependencies and build images.
 - **GGUF models**: put your `.gguf` models in `models/`. If at least one is present, `start.bat` auto-enables the llama.cpp server.
-- **No GPU**: run `docker-compose up -d` (llamacpp will fail but everything else works), or edit `docker-compose.yml` to disable `llamacpp`.
+- **No GPU**: nothing to do — `docker compose up -d` no longer starts `llamacpp`. See the next section.
+
+### Works with no LLM at all
+
+You don't need a language model to get started. Run `start-lite.bat`, upload a PDF, and search it — no Ollama, no GPU, no API key.
+
+| Works without an LLM | Needs an LLM |
+|---|---|
+| Upload and indexing (PDF, EPUB, audio, video, YouTube) | Chat with citations |
+| Semantic search (pgvector) | Document summaries |
+| Keyword search (Postgres FTS) | Concept graph and wiki |
+| RRF fusion, MMR re-ranking | |
+
+Documents indexed without an LLM finish as `completed`, never as errors — their chunks and embeddings are intact and searchable. The features that do need one show an explanation and a **"Connect a model"** button instead of an empty screen; the button opens Settings directly on Chat Settings with the connection form already expanded, not just the Settings page in general.
+
+If you pick local llama.cpp and don't have a model installed yet, the same panel offers an **"Install a local model"** button that takes you to Discover Models — where you can search Hugging Face and pull a GGUF — instead of leaving you at a bare "No models found."
+
+Once you connect a provider, Settings → Chat offers to generate the missing summaries and concepts for documents you already indexed. It reuses the existing index — nothing is re-uploaded or re-embedded — and it never starts on its own.
+
+### Bring your own LLM server (slim mode)
+
+MNEMOS ships with a bundled llama.cpp container, but you probably already run Ollama or LM Studio. Slim mode skips the bundled server entirely — no second model download, no GPU required.
+
+**Requirements**: Docker. An OpenAI-compatible server is optional — without one you get indexing and search:
+- **Ollama** → `http://localhost:11434/v1`
+- **LM Studio** → `http://localhost:1234/v1` (start the server from the Developer tab)
+
+```bash
+git clone https://github.com/qepri/MNEMOS.git
+cd mnemos/dev
+
+# Create .env from the slim preset
+powershell -ExecutionPolicy Bypass -File presets/apply.ps1 -Preset slim
+
+# Start everything except the bundled LLM server
+docker compose up -d
+```
+
+Open <http://localhost:5200>.
+
+The preset targets Ollama by default. For LM Studio or a different port, edit `.env`:
+
+```env
+LLM_PROVIDER=lm_studio
+LOCAL_LLM_BASE_URL=http://host.docker.internal:1234/v1
+```
+
+Use `host.docker.internal`, not `localhost` — inside a container `localhost` is the container itself.
+
+> `LLM_PROVIDER=lm_studio` works with **any** OpenAI-compatible server (Ollama, vLLM, llama-server). The name is historical. Don't use `custom`: that path requires a stored connection in the database and fails on a fresh install.
+
+**Verify**: `curl http://localhost:5000/api/ready` should return `200` and `"status": "ready"`. In slim mode the response has no `llamacpp` field — that's correct, there's no bundled server to report on.
+
+**Want the bundled server instead?** `docker compose --profile local-llm up -d` (needs an NVIDIA GPU; set `LLM_PROVIDER=llamacpp` in `.env`).
+
+Notes:
+- **Embeddings run on CPU** in slim mode, leaving your GPU entirely to your own LLM server.
+- **Switching modes is safe**: the slim preset doesn't touch `EMBEDDING_MODEL` or `EMBEDDING_DIMENSION`, so your existing documents and vectors stay valid.
+- Presets only write `.env` when one doesn't exist. To convert an existing install, edit those three keys by hand.
 
 ---
 
@@ -797,7 +1102,7 @@ Map-Reduce structured summaries:
 
 | Variable | Values | Purpose |
 |---|---|---|
-| `LLM_PROVIDER` | `openai`, `anthropic`, `lm_studio`, `ollama` | Selects the LLM engine |
+| `LLM_PROVIDER` | `openai`, `anthropic`, `lm_studio`, `llamacpp`, `custom` | Selects the LLM engine |
 | `OPENAI_API_KEY` | `sk-...` | OpenAI API key |
 | `OPENAI_MODEL` | `gpt-4o-mini`, `gpt-4o`, etc. | OpenAI model |
 | `ANTHROPIC_API_KEY` | `sk-ant-...` | Anthropic API key |
@@ -896,7 +1201,7 @@ The LLM auto-generates search queries and results are integrated into context.
 ### Long-Term Memory
 ```env
 MEMORY_ENABLED=true
-MEMORY_PROVIDER=ollama        # or openai
+MEMORY_PROVIDER=llamacpp      # or openai
 ```
 The system extracts facts about the user and remembers them across conversations.
 
@@ -941,6 +1246,101 @@ Edit `claude_desktop_config.json`:
 | No LLM response | LLM not configured | Check `LLM_PROVIDER` and credentials in `.env` |
 | Whisper out of memory | Model too large | Use `WHISPER_MODEL=base` or `tiny` |
 | LM Studio won't connect | CORS or wrong URL | Check `http://host.docker.internal:1234/v1` and CORS enabled |
+| Chat dormant although the LLM server is running | May be container networking, not a missing model | `docker-compose exec app python -c "import requests;print(requests.get('http://host.docker.internal:11434',timeout=3).status_code)"` — a failure here means networking |
+| Library looks empty after switching runtime | Volumes are per-runtime | Your data is still in the other runtime — see "Switching between Docker and Podman" |
+| Says no runtime found but `podman-machine-default` exists in WSL | Old install, CLI removed | `winget install RedHat.Podman`, or `wsl --unregister podman-machine-default` |
+
+---
+
+## Switching between Docker and Podman
+
+Your uploaded files (`./data/uploads`) carry over automatically — they're plain
+host folders. Only the database needs moving, because named volumes belong to
+whichever runtime created them:
+
+```bat
+:: 1. With Docker still running - dump the database
+docker-compose exec -T db pg_dump -U mnemos_user mnemos_db > backups\migrate.sql
+
+:: 2. Stop the stack and start under Podman
+docker-compose down
+set MNEMOS_RUNTIME=podman
+start-lite.bat
+
+:: 3. Restore into Podman's database
+type backups\migrate.sql | docker-compose exec -T db psql -U mnemos_user mnemos_db
+```
+
+Embeddings travel inside the dump — **nothing is re-embedded or re-uploaded**.
+Keep `MNEMOS_RUNTIME=podman` set (or uninstall Docker Desktop) so later launches
+don't flip back.
+
+### GPU note under Podman
+
+The bundled llama.cpp (`--profile local-llm`) needs NVIDIA CDI setup under
+Podman/WSL2, which is manual. Slim mode — Ollama or LM Studio on the host — is
+the recommended path under Podman and needs none of it.
+
+## Updates
+
+**Updates are manual.** MNEMOS does not check for new versions at startup, does
+not update in the background, and does not notify you. It stays on the version
+you have until you ask it to move:
+
+```powershell
+mnemos update
+```
+
+What it does, in this order:
+
+1. Reads `MNEMOS_VERSION` from your `.env` and asks GitHub for the latest
+   release. If they match, it does nothing and exits.
+2. Asks you to confirm, showing which version to which.
+3. **Backs up the database** to `backups/mnemos_db_<version>_<timestamp>.sql`
+   and prints the path. If the backup fails or comes out empty, it stops
+   without having changed anything.
+4. Downloads the new version's files and **overlays** them onto what you have.
+   It deletes no directories: your `.env` (with your API keys and settings),
+   `uploads/`, `backups/` and `models/` are not in the archive and survive
+   untouched.
+5. Rewrites exactly the `MNEMOS_VERSION=` line of your `.env`.
+6. Pulls the new images and restarts.
+
+The backup goes **first** because schema migrations apply themselves when the
+container starts — by the time the app answers, the database has already
+changed.
+
+**There is no automatic rollback**, deliberately: it would be the
+least-tested path in the program and would only ever run when something had
+already gone wrong. If the update fails, the script prints the backup path and
+the command to restore it:
+
+```powershell
+cd $env:USERPROFILE\mnemos
+docker-compose up -d --wait db
+cmd /c 'docker-compose exec -T db psql -U mnemos_user mnemos_db < "backups\<your-backup>.sql"'
+```
+
+Single quotes outside, double inside: PowerShell hands the whole line to cmd,
+which is what performs the `<` redirect. Swapping them does not work.
+
+To take a backup any time, without updating anything:
+
+```powershell
+mnemos backup
+```
+
+It writes the dump to `backups/mnemos_db_<timestamp>.sql`, checks it did not
+come out empty, and prints the restore command. It covers the database —
+documents, chunks, graph, conversations and settings. Uploaded files live in
+`uploads/` and are backed up separately, by copying the folder.
+
+> If you installed by cloning the repo, your `.env` has no `MNEMOS_VERSION` and
+> `mnemos update` will tell you so instead of acting. There, updating is
+> `git pull` and `start.bat`.
+
+The rules these scripts follow are written down in
+[`INSTALLER-CONSTITUTION.md`](INSTALLER-CONSTITUTION.md).
 
 ---
 

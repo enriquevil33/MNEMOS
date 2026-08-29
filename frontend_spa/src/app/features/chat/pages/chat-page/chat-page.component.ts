@@ -13,6 +13,8 @@ import { ToastrService } from 'ngx-toastr';
 import { ChatEmptyStateComponent } from '../../components/chat-empty-state/chat-empty-state.component';
 import { ChatInputComponent } from '../../components/chat-input/chat-input.component';
 import { ThemeService } from '@services/theme.service';
+import { LlmAvailabilityService } from '@services/llm-availability.service';
+import { LlmDormantComponent } from '@shared/components/llm-dormant/llm-dormant.component';
 
 @Component({
   selector: 'app-chat-page',
@@ -24,7 +26,8 @@ import { ThemeService } from '@services/theme.service';
     ImageModalComponent,
     VoiceVisualizerComponent,
     ChatEmptyStateComponent,
-    ChatInputComponent
+    ChatInputComponent,
+    LlmDormantComponent
   ],
   templateUrl: './chat-page.component.html',
   styleUrl: './chat-page.component.css'
@@ -40,6 +43,7 @@ export class ChatPage {
   voiceService = inject(VoiceService); // Inject VoiceService
 
   themeService = inject(ThemeService);
+  llmAvailability = inject(LlmAvailabilityService);
   isLlmModalOpen = signal<boolean>(false);
 
   @ViewChild('scrollContainer') private scrollContainer!: ElementRef;
@@ -48,7 +52,7 @@ export class ChatPage {
     const prefs = this.settingsService.chatPreferences();
     if (!prefs) return '...';
 
-    const provider = prefs.llm_provider || 'ollama';
+    const provider = prefs.llm_provider || 'llamacpp';
 
     if (provider === 'custom') {
       const connId = prefs.active_connection_id;
@@ -59,9 +63,9 @@ export class ChatPage {
       return `${name} / ${prefs.selected_llm_model || '...'}`;
     }
 
-    if (provider === 'ollama') {
+    if (provider === 'llamacpp') {
       const model = this.settingsService.currentModel();
-      return `ollama / ${model || '...'}`;
+      return `llamacpp / ${model || '...'}`;
     }
 
     return `${provider} / ${prefs.selected_llm_model || '...'}`;

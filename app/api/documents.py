@@ -1,5 +1,5 @@
 import logging
-from flask import Blueprint, request, render_template, jsonify, send_from_directory, Response
+from flask import Blueprint, request, jsonify, send_from_directory, Response
 from werkzeug.utils import secure_filename
 from app.models.document import Document
 from app.models.section import DocumentSection
@@ -14,17 +14,39 @@ logger = logging.getLogger(__name__)
 
 bp = Blueprint('documents', __name__, url_prefix='/api/documents')
 
+# Accepted extensions -> internal file_type. Anything not listed is rejected
+# at the boundary rather than being guessed at.
+ALLOWED_EXTENSIONS = {
+    'pdf': 'pdf',
+    'epub': 'epub',
+    'mp3': 'audio', 'wav': 'audio', 'm4a': 'audio', 'opus': 'audio',
+    'flac': 'audio', 'ogg': 'audio', 'aac': 'audio',
+    'mp4': 'video', 'webm': 'video', 'mov': 'video',
+    'mkv': 'video', 'avi': 'video',
+}
+
+MAX_UPLOAD_BY_TYPE = {
+    'pdf': settings.MAX_UPLOAD_DOCUMENT,
+    'epub': settings.MAX_UPLOAD_DOCUMENT,
+    'audio': settings.MAX_UPLOAD_AUDIO,
+    'video': settings.MAX_UPLOAD_VIDEO,
+}
+
+
 def detect_file_type(filename):
-    ext = filename.rsplit('.', 1)[1].lower()
-    if ext == 'pdf':
-        return 'pdf'
-    if ext == 'epub':
-        return 'epub'
-    if ext in ['mp3', 'wav', 'm4a', 'opus']:
-        return 'audio'
-    if ext in ['mp4', 'webm', 'mov']:
-        return 'video'
-    return 'audio' # Default / Fallback
+    """Map a filename to its internal file_type, or None if unsupported."""
+    _, _, ext = filename.rpartition('.')
+    return ALLOWED_EXTENSIONS.get(ext.lower()) if ext else None
+
+
+def _uploaded_size(file_storage) -> int:
+    """Size of an uploaded file without reading it into memory."""
+    stream = file_storage.stream
+    pos = stream.tell()
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    stream.seek(pos)
+    return size
 
 @bp.route('/', methods=['GET'])
 def list_documents():
@@ -51,9 +73,6 @@ def list_documents():
              
     documents = query.order_by(Document.created_at.desc()).all()
     
-    if request.headers.get('HX-Request') and not request.headers.get('HX-History-Restore-Request'):
-        return render_template('partials/document_list.html', documents=documents)
-    
     return jsonify([d.to_dict() for d in documents])
 
 @bp.route('/upload', methods=['POST'])
@@ -67,14 +86,33 @@ def upload_document():
     
     if file and file.filename:
         logger.info(f"Processing file upload: {file.filename}")
+
+        # Validate before anything is persisted or queued.
+        file_type = detect_file_type(file.filename)
+        if file_type is None:
+            accepted = ', '.join(sorted(ALLOWED_EXTENSIONS))
+            return jsonify({
+                "error": f"Unsupported file type. Accepted extensions: {accepted}"
+            }), 400
+
+        limit = MAX_UPLOAD_BY_TYPE[file_type]
+        size = _uploaded_size(file)
+        if size > limit:
+            return jsonify({
+                "error": (
+                    f"File too large: {size / (1024**2):.1f} MB exceeds the "
+                    f"{limit / (1024**2):.0f} MB limit for {file_type} uploads."
+                )
+            }), 413
+
         filename = secure_filename(file.filename)
         # Ensure unique filename to prevent overwrite
         saved_filename = f"{uuid4().hex}_{filename}"
-        
+
         doc = Document(
             filename=saved_filename,
             original_filename=file.filename,
-            file_type=detect_file_type(file.filename),
+            file_type=file_type,
             status='pending'
         )
         file_path_disk = os.path.join(settings.UPLOAD_FOLDER, doc.filename)
@@ -105,9 +143,6 @@ def upload_document():
     
     process_document_task.delay(str(doc.id))
     logger.info(f"Task enqueued for document {doc.id}")
-    
-    if request.headers.get('HX-Request'):
-        return render_template('partials/document_item.html', document=doc)
     
     return jsonify(doc.to_dict()), 201
 
@@ -166,19 +201,21 @@ def delete_document(doc_id):
 
 @bp.route('/<string:doc_id>/status', methods=['GET'])
 def get_document_status(doc_id):
-    """HTMX polling endpoint for status updates."""
+    """Polling endpoint for status updates."""
     # Reduced logging here to avoid spamming
     doc = db.session.query(Document).get(doc_id)
     if not doc:
         return "", 404
-        
-    if request.headers.get('HX-Request'):
-        return render_template('partials/document_item.html', document=doc)
-        
+
+    # `pipeline` is additive - existing consumers keep reading status/progress/
+    # error unchanged. It lets the UI tell "no summary because no LLM" from
+    # "summary generated" without a second request. Absent for documents
+    # processed before per-stage records existed, so treat it as optional.
     return jsonify({
-        "status": doc.status, 
-        "progress": doc.processing_progress, 
-        "error": doc.error_message
+        "status": doc.status,
+        "progress": doc.processing_progress,
+        "error": doc.error_message,
+        "pipeline": (doc.metadata_ or {}).get("pipeline"),
     })
 
 @bp.route('/<string:doc_id>/content', methods=['GET'])
@@ -335,6 +372,70 @@ def generate_summary(doc_id):
     logger.info(f"Manual summary generation triggered for {doc_id}")
     
     return jsonify({'status': 'queued'}), 202
+
+def _llm_backfill_candidates():
+    """Documents that finished indexing but never got their LLM-dependent parts.
+
+    Eligibility is a query, not a stored flag - a `needs_backfill` column would
+    be a denormalization that goes stale against the data it describes.
+    """
+    from app.models.knowledge_graph import HyperEdge
+
+    completed = db.session.query(Document).filter(Document.status == 'completed').all()
+    with_edges = {
+        row[0] for row in db.session.query(HyperEdge.source_document_id)
+        .filter(HyperEdge.source_document_id.isnot(None)).distinct().all()
+    }
+
+    needs_summary = [d for d in completed if not d.summary]
+    needs_concepts = [d for d in completed if d.id not in with_edges]
+    return needs_summary, needs_concepts
+
+
+@bp.route('/llm-backfill', methods=['GET'])
+def llm_backfill_status():
+    """How much work a backfill would be, so the UI can say '20 documents'
+    before the user commits to it.
+    """
+    needs_summary, needs_concepts = _llm_backfill_candidates()
+    return jsonify({
+        'needs_summary': len(needs_summary),
+        'needs_concepts': len(needs_concepts),
+        'total': len({d.id for d in needs_summary} | {d.id for d in needs_concepts}),
+    })
+
+
+@bp.route('/llm-backfill', methods=['POST'])
+def llm_backfill():
+    """Generate summaries and concepts for already-indexed documents.
+
+    Enqueues the existing per-document tasks rather than adding new ones -
+    neither re-runs extraction or embedding, so a backfill never re-does the
+    expensive part.
+
+    Never triggered automatically. SummaryService fans out to five threads per
+    document, so auto-backfilling a library the moment a provider is connected
+    would saturate a local GPU for a long time without the user asking.
+    """
+    from app.tasks.processing import generate_summary_task, reprocess_hypergraph_task
+
+    needs_summary, needs_concepts = _llm_backfill_candidates()
+
+    for doc in needs_summary:
+        generate_summary_task.delay(str(doc.id))
+    for doc in needs_concepts:
+        reprocess_hypergraph_task.delay(str(doc.id))
+
+    queued = len({d.id for d in needs_summary} | {d.id for d in needs_concepts})
+    logger.info(f"LLM backfill queued for {queued} document(s)")
+
+    return jsonify({
+        'status': 'queued',
+        'summaries_queued': len(needs_summary),
+        'concepts_queued': len(needs_concepts),
+        'documents': queued,
+    }), 202
+
 
 @bp.route('/backfill-concepts', methods=['POST'])
 def backfill_concepts():

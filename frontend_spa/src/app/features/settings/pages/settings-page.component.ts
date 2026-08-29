@@ -1,6 +1,7 @@
-import { Component, signal, inject, OnInit, computed } from '@angular/core';
+import { Component, signal, inject, OnInit, computed, DestroyRef } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { CommonModule } from '@angular/common';
-import { RouterLink } from '@angular/router';
+import { RouterLink, ActivatedRoute, Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { SettingsService } from '@services/settings.service';
 import { ToastrService } from 'ngx-toastr';
@@ -13,6 +14,7 @@ import { SettingsDiscoverTabComponent } from '../components/settings-discover-ta
 import { SettingsManageTabComponent } from '../components/settings-manage-tab/settings-manage-tab.component';
 import { SettingsVoiceTabComponent } from '../components/settings-voice-tab/settings-voice-tab.component';
 import { SettingsChatTabComponent } from '../components/settings-chat-tab/settings-chat-tab.component';
+import { LlmBackfillCardComponent } from '../components/llm-backfill-card.component';
 
 @Component({
     selector: 'app-settings-page',
@@ -27,7 +29,8 @@ import { SettingsChatTabComponent } from '../components/settings-chat-tab/settin
         SettingsDiscoverTabComponent,
         SettingsManageTabComponent,
         SettingsVoiceTabComponent,
-        SettingsChatTabComponent
+        SettingsChatTabComponent,
+        LlmBackfillCardComponent
     ],
     host: { class: 'flex flex-col h-full w-full' },
     templateUrl: './settings-page.component.html',
@@ -36,9 +39,13 @@ import { SettingsChatTabComponent } from '../components/settings-chat-tab/settin
 export class SettingsPage implements OnInit {
     settingsService = inject(SettingsService);
     toastr = inject(ToastrService);
+    private route = inject(ActivatedRoute);
+    private router = inject(Router);
+    private destroyRef = inject(DestroyRef);
     protected readonly AppRoutes = AppRoutes;
 
-    activeTab = signal<'models' | 'discover' | 'manage' | 'chat' | 'voice' | 'plugins'>('models');
+    private static readonly TABS = ['models', 'discover', 'manage', 'chat', 'voice', 'plugins'] as const;
+    activeTab = signal<typeof SettingsPage.TABS[number]>('models');
 
     ggufModels = signal<any[]>([]);
     currentGgufModel = signal<string>('');
@@ -61,7 +68,27 @@ export class SettingsPage implements OnInit {
     selectedRepoId = signal<string | null>(null);
     hardwareInfo = signal<{ ram_available: number, vram_available: number, gpu_name: string | null } | null>(null);
 
+    // ?create=custom-connection additionally opens the chat tab's provider
+    // selector straight onto a blank "Create New Connection" form, so a link
+    // can point at the exact field the user needs rather than just the tab.
+    openCreateConnection = signal(false);
+
     ngOnInit() {
+        // ?tab=chat lets links (e.g. "Connect a model") open Settings on the
+        // right tab directly, instead of always landing on Installed Models.
+        // A *subscription*, not a one-time snapshot read: Angular reuses this
+        // component instance for same-route navigations (e.g. a button inside
+        // Settings itself linking chat -> discover), so a snapshot taken once
+        // in ngOnInit would miss those and silently do nothing.
+        this.route.queryParamMap.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(params => {
+            const requestedTab = params.get('tab');
+            if ((SettingsPage.TABS as readonly string[]).includes(requestedTab ?? '')
+                && requestedTab !== this.activeTab()) {
+                this.switchTab(requestedTab as typeof SettingsPage.TABS[number]);
+            }
+            this.openCreateConnection.set(params.get('create') === 'custom-connection');
+        });
+
         this.loadAllData();
         this.startDownloadPolling();
     }
@@ -183,8 +210,15 @@ export class SettingsPage implements OnInit {
         }
     }
 
-    switchTab(tab: 'models' | 'discover' | 'manage' | 'chat' | 'voice' | 'plugins') {
+    switchTab(tab: typeof SettingsPage.TABS[number]) {
         this.activeTab.set(tab);
+        // replaceUrl: switching tabs isn't a navigation a user expects "Back" to undo.
+        this.router.navigate([], {
+            relativeTo: this.route,
+            queryParams: { tab },
+            queryParamsHandling: 'merge',
+            replaceUrl: true
+        });
         if (tab === 'manage') {
             this.scanImports();
         } else if (tab === 'discover') {
@@ -217,19 +251,6 @@ export class SettingsPage implements OnInit {
             console.error(err);
         } finally {
             this.isSearching.set(false);
-        }
-    }
-
-    async handlePullModel(modelName: string) {
-        try {
-            const res = await this.settingsService.pullModel({ model: modelName });
-            this.activeDownloads.update(d => ({
-                ...d,
-                [res.task_id]: { task_id: res.task_id, model: modelName, status: 'starting', progress: 0 }
-            }));
-            this.toastr.info(`Started pulling ${modelName}`);
-        } catch (err) {
-            this.toastr.error('Failed to start pull');
         }
     }
 
