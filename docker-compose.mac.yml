@@ -3,6 +3,14 @@
 # Ollama nativo en Mac (host.docker.internal:11434)
 
 services:
+  frontend:
+    build: ./frontend_spa
+    restart: unless-stopped
+    ports:
+      - "5200:80"
+    depends_on:
+      - app
+
   app:
     build: .
     image: mnemos-backend:latest
